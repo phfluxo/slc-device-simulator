@@ -1,0 +1,28 @@
+services:
+  mosquitto:
+    image: eclipse-mosquitto:latest
+    env_file:
+      - .env
+    ports:
+      - "1883:1883"
+    volumes:
+      - ./config/mosquitto.conf:/mosquitto/config/mosquitto.conf
+      - ./scripts/mosquitto-entrypoint.sh:/entrypoint.sh
+    entrypoint: ["/bin/sh", "/entrypoint.sh"]
+    healthcheck:
+      test: ["CMD", "mosquitto_sub", "-h", "127.0.0.1", "-t", "$$SYS/broker/version", "-C", "1", "-W", "5", "-p", "1883", "-u", "user", "-P", "pass"]
+      interval: 5s
+      timeout: 10s
+      retries: 5
+      start_period: 10s
+
+  simulator:
+    build: .
+    depends_on:
+      mosquitto:
+        condition: service_healthy
+    env_file:
+      - .env
+    volumes:
+      - .:/app
+    command: ["python", "main.py"]

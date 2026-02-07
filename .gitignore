@@ -1,0 +1,9 @@
+# Ambiente
+.env
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Estado dos dispositivos (pasta data/)
+data/*.json

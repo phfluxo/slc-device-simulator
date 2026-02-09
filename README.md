@@ -36,6 +36,7 @@ cp .env.example .env
 | `MQTT_PORT` | Sim | Porta (ex.: `1883`) |
 | `MQTT_USER` | Sim | Usuário MQTT |
 | `MQTT_PASS` | Sim | Senha MQTT |
+| `REPORT_RETURN_FORMAT` | Não | Retorno de report/report2: `json` (legível, com vírgula final) ou `msgpack` (igual ao dispositivo). Default: `msgpack` |
 | `NUM_DEVICES` | Não | Número de dispositivos a simular (default: `1`) |
 | `OPENWEATHER_API_KEY` | Não | Chave OpenWeather; se definida, usa temperatura real da API |
 
@@ -50,7 +51,7 @@ cp .env.example .env
 
 ## Tópicos (resumo)
 
-- **Respostas (assinar):** `slc/cmd/<MAC>/report` e `slc/cmd/<MAC>/report2` (payload msgpack).
+- **Respostas (assinar):** `slc/cmd/<MAC>/report` e `slc/cmd/<MAC>/report2` (payload conforme `REPORT_RETURN_FORMAT`: json ou msgpack).
 - **Comandos (publicar para o device):**
   - `slc/cmd/<MAC>/get/report`, `get/report2` (pedido imediato; payload vazio)
   - `slc/cmd/<MAC>/actuator/ctrl_mode` (0/1), `actuator/reboot`, `actuator/dimmer` (0–100), `actuator/dimmer/multi`, `actuator/relay` (0/1)

@@ -12,7 +12,7 @@ import paho.mqtt.client as mqtt
 import msgpack
 import requests
 
-from src.config import STATE_DIR, topic_cmd
+from src.config import REPORT_RETURN_FORMAT, STATE_DIR, topic_cmd
 
 logger = logging.getLogger(__name__)
 
@@ -368,6 +368,21 @@ class SLCDevice:
         time.sleep(self.state["delay"])
         self._save_state()
 
+    def _serialize_report_payload(self, data: dict):
+        """
+        Serializa o payload de report/report2 conforme REPORT_RETURN_FORMAT.
+        - msgpack: bytes (igual ao dispositivo real).
+        - json: string com vírgula após o último item (facilita visualização).
+        """
+        if REPORT_RETURN_FORMAT == "msgpack":
+            return msgpack.packb(data)
+        if REPORT_RETURN_FORMAT == "json":
+            payload = json.dumps(data)
+            if payload.endswith("}"):
+                payload = payload[:-1] + ",}"
+            return payload
+        return None
+
     def _publish_event(self, event_type: str, timestamp: int):
         """Publica evento em slc/cmd/<MAC>/event/<event_type> (doc: timestamp Unix)."""
         try:
@@ -403,7 +418,7 @@ class SLCDevice:
                 "iccid": self.state.get("iccid", ""),
                 "DALI_cnt": self.state.get("DALI_cnt", 0),
             }
-            payload = msgpack.packb(report)
+            payload = self._serialize_report_payload(report)
             self.client.publish(topic_cmd(self.mac, "report"), payload)
             print(f"{self.mac} sent report")
         except Exception as e:
@@ -434,7 +449,7 @@ class SLCDevice:
                 ),
                 "relay_cfg": relay_cfg,
             }
-            payload = msgpack.packb(report)
+            payload = self._serialize_report_payload(report)
             self.client.publish(topic_cmd(self.mac, "report2"), payload)
             print(f"{self.mac} sent report2")
         except Exception as e:

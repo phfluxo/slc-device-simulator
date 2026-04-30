@@ -1,12 +1,15 @@
 import argparse
 import os
-import threading
+import sys
 import time
 from src.config import STATE_DIR, get_existing_macs
 from src.slc_device import SLCDevice, generate_mac
 
 
 def main():
+    # Evita escrita de __pycache__ em ambientes com volume read-only / permissões restritas
+    sys.dont_write_bytecode = True
+
     parser = argparse.ArgumentParser(description="Simulador SLC")
     parser.add_argument("--mean_temp", type=float, default=30.0, help="Média temp (°C)")
     parser.add_argument(
@@ -44,6 +47,8 @@ def main():
         else:
             print(f"Criando {len(macs)} device(s) em {STATE_DIR}/")
 
+    # Construção dos devices (sem threads por device).
+    # Conexão é iniciada de forma não-bloqueante e o loop central faz MQTT + timers.
     devices = []
     for i, mac in enumerate(macs):
         device = SLCDevice(
@@ -59,13 +64,54 @@ def main():
             mean_lux=args.mean_lux,
             lux_variance=args.lux_variance,
         )
-        threading.Thread(target=device.run, daemon=True).start()
         devices.append(device)
-        print(f"Device {i + 1} started: MAC {mac}")
+        print(f"Device {i + 1} created: MAC {mac}")
 
-    # Mantém rodando
+    # Inicia conexão em lotes para evitar “thundering herd” no broker.
+    # Ajuste conforme a capacidade do broker/host.
+    connect_batch = int(os.getenv("CONNECT_BATCH", "500"))
+    connect_sleep_s = float(os.getenv("CONNECT_BATCH_SLEEP_S", "0.05"))
+    for i, d in enumerate(devices, start=1):
+        d.start_connect()
+        if connect_batch > 0 and (i % connect_batch) == 0:
+            time.sleep(connect_sleep_s)
+
+    # Loop central:
+    # - processa I/O MQTT chamando loop() em subset de devices por iteração
+    # - executa tick() (sensores/reports/persistência) em todos, porém com baixa frequência
+    mqtt_loops_per_iter = int(os.getenv("MQTT_LOOPS_PER_ITER", "2000"))
+    tick_period_s = float(os.getenv("TICK_PERIOD_S", "1.0"))
+    idle_sleep_s = float(os.getenv("IDLE_SLEEP_S", "0.005"))
+
+    idx = 0
+    next_tick = time.time()
+    n = len(devices)
     while True:
-        time.sleep(1)
+        now = time.time()
+
+        # MQTT I/O: processa um "chunk" por iteração para não travar CPU em N muito alto.
+        if n:
+            chunk = mqtt_loops_per_iter if mqtt_loops_per_iter > 0 else n
+            end = idx + chunk
+            if end <= n:
+                for d in devices[idx:end]:
+                    d.loop(timeout=0.0)
+                idx = end % n
+            else:
+                # wrap
+                for d in devices[idx:n]:
+                    d.loop(timeout=0.0)
+                for d in devices[0 : (end - n)]:
+                    d.loop(timeout=0.0)
+                idx = end - n
+
+        # Timers/sensores/reports: roda em frequência baixa (default 1Hz)
+        if now >= next_tick:
+            for d in devices:
+                d.tick(now)
+            next_tick = now + tick_period_s
+
+        time.sleep(idle_sleep_s)
 
 
 if __name__ == "__main__":

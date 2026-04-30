@@ -5,7 +5,6 @@ Simulador de dispositivo SLC (compatível com a documentação MQTT SLC).
 import json
 import logging
 import random
-import threading
 import time
 import os
 import paho.mqtt.client as mqtt
@@ -103,19 +102,41 @@ class SLCDevice:
         api_key=None,
         location="Planalto, Bahia, BR",
         state_dir=None,
+        *,
+        keepalive=60,
+        sensor_period_s=1.0,
     ):
         self.mac = mac
         self.broker = broker
         self.port = port
         self.user = user
         self.pw = pw
+        self.keepalive = int(keepalive)
+        self.sensor_period_s = float(sensor_period_s)
         _ensure_state_dir()
         self._state_dir = state_dir or STATE_DIR
         self.state_file = os.path.join(self._state_dir, f"{mac}.json")
+
+        # Se o arquivo já existe mas não é gravável (ex.: foi criado por outro user/uid),
+        # migra para um diretório de fallback gravável para não travar a simulação.
+        if os.path.exists(self.state_file) and not os.access(self.state_file, os.W_OK):
+            fallback_dir = os.getenv("STATE_DIR_FALLBACK", "/tmp/slc-device-state")
+            try:
+                os.makedirs(fallback_dir, exist_ok=True)
+                self._state_dir = fallback_dir
+                self.state_file = os.path.join(self._state_dir, f"{mac}.json")
+            except OSError:
+                # Se nem o fallback funcionar, mantém o original e deixa o erro aparecer
+                pass
         self.mean_temp = mean_temp
         self.temp_variance = temp_variance
         self.mean_lux = mean_lux
         self.lux_variance = lux_variance
+
+        # Controle de persistência: evitar I/O excessivo em simulações grandes
+        self._dirty = False
+        self._last_save = 0.0
+        self._save_min_interval_s = 30.0  # ajustável pelo chamador, se necessário
 
         self.state = {
             "boot_counter": 0,
@@ -160,25 +181,23 @@ class SLCDevice:
 
         self._load_state()
         self.state["boot_counter"] += 1
-        self._save_state()
+        self._dirty = True
+        self._maybe_save_state(force=True)
 
         self.client = mqtt.Client(client_id=mac)
         self.client.username_pw_set(user, pw)
         self.client.on_connect = self._on_connect
         self.client.on_message = self._on_message
+        self.client.reconnect_delay_set(min_delay=1, max_delay=30)
 
-        for attempt in range(30):
-            try:
-                self.client.connect(broker, port)
-                break
-            except Exception as e:
-                if attempt == 29:
-                    raise
-                print(f"{mac} aguardando broker ({broker}:{port})... ({e})")
-                time.sleep(2)
+        # Timers por device (sem threads)
+        now = time.time()
+        self._next_sensor_at = now  # atualiza sensores no primeiro tick
+        self._next_report_at = now + float(self.state.get("report_peri", 60) or 0)
+        self._next_report2_at = now + float(self.state.get("report2_peri", 7200) or 0)
 
-        threading.Thread(target=self._simulate_sensors, daemon=True).start()
-        threading.Thread(target=self._periodic_tasks, daemon=True).start()
+        # Estado de conexão/controlador do loop
+        self._connect_started = False
 
     def _fetch_real_data(self, api_key, location):
         try:
@@ -215,6 +234,20 @@ class SLCDevice:
                 json.dump(self.state, f, indent=2)
         except Exception as e:
             logger.exception("%s erro ao salvar estado: %s", self.mac, e)
+
+    def _maybe_save_state(self, *, force: bool = False):
+        """
+        Evita salvar em disco com frequência alta (muitos devices = muito I/O).
+        Salva apenas se houver mudanças (_dirty) e respeita intervalo mínimo.
+        """
+        if not self._dirty:
+            return
+        now = time.time()
+        if not force and (now - self._last_save) < self._save_min_interval_s:
+            return
+        self._save_state()
+        self._dirty = False
+        self._last_save = now
 
     def _on_connect(self, client, userdata, flags, rc):
         print(f"{self.mac} connected (rc: {rc})")
@@ -366,7 +399,8 @@ class SLCDevice:
                 self._send_report2()
 
         time.sleep(self.state["delay"])
-        self._save_state()
+        self._dirty = True
+        self._maybe_save_state()
 
     def _serialize_report_payload(self, data: dict):
         """
@@ -455,58 +489,83 @@ class SLCDevice:
         except Exception as e:
             logger.exception("%s erro ao enviar report2: %s", self.mac, e)
 
-    def _simulate_sensors(self):
-        while True:
-            try:
-                self.state["lux"] = random.uniform(
-                    self.mean_lux - self.lux_variance, self.mean_lux + self.lux_variance
-                )
-                self.state["temp"] = random.uniform(
-                    self.mean_temp - self.temp_variance,
-                    self.mean_temp + self.temp_variance,
-                )
-                if self.state["relay"]:
-                    self.state["lamp_time"] = self.state.get("lamp_time", 0) + 1
-                self.state["state_on_time"] = self.state.get("state_on_time", 0) + 1
-                if self.state["ctrl_mode"] == 0:
-                    rc = self.state.get("relay_cfg", {})
-                    if self.state["lux"] <= rc.get("on", 40):
-                        self.state["relay"] = True
-                    elif self.state["lux"] >= rc.get("off", 60):
-                        self.state["relay"] = False
-            except Exception as e:
-                logger.exception("%s erro em _simulate_sensors: %s", self.mac, e)
-            time.sleep(1)
+    def _tick_sensors(self, now: float):
+        try:
+            self.state["lux"] = random.uniform(
+                self.mean_lux - self.lux_variance, self.mean_lux + self.lux_variance
+            )
+            self.state["temp"] = random.uniform(
+                self.mean_temp - self.temp_variance,
+                self.mean_temp + self.temp_variance,
+            )
+            if self.state["relay"]:
+                self.state["lamp_time"] = self.state.get("lamp_time", 0) + 1
+            self.state["state_on_time"] = self.state.get("state_on_time", 0) + 1
+            if self.state["ctrl_mode"] == 0:
+                rc = self.state.get("relay_cfg", {})
+                if self.state["lux"] <= rc.get("on", 40):
+                    self.state["relay"] = True
+                elif self.state["lux"] >= rc.get("off", 60):
+                    self.state["relay"] = False
+            self._dirty = True
+        except Exception as e:
+            logger.exception("%s erro em _tick_sensors: %s", self.mac, e)
 
-    def _periodic_tasks(self):
-        last_report = time.time()
-        last_report2 = time.time()
-        while True:
-            try:
-                now = time.time()
-                rp = self.state.get("report_peri", 60)
-                r2p = self.state.get("report2_peri", 7200)
-                if rp > 0 and (now - last_report) >= rp:
-                    self._send_report()
-                    last_report = now
-                if r2p > 0 and (now - last_report2) >= r2p:
-                    self._send_report2()
-                    last_report2 = now
-            except Exception as e:
-                logger.exception("%s erro em _periodic_tasks: %s", self.mac, e)
-            time.sleep(1)
+    def start_connect(self):
+        """
+        Inicia conexão MQTT de forma não-bloqueante.
+        Requer que o chamador chame `loop()` periodicamente.
+        """
+        if self._connect_started:
+            return
+        # connect_async enfileira o connect; a conexão acontece no loop()
+        self.client.connect_async(self.broker, self.port, keepalive=self.keepalive)
+        self._connect_started = True
+
+    def loop(self, timeout: float = 0.0) -> int:
+        """
+        Processa I/O MQTT. Retorna o código de `client.loop()`.
+        """
+        return self.client.loop(timeout=timeout)
+
+    def tick(self, now: float):
+        """
+        Tick do device (sem threads): sensores + reports + persistência.
+        Deve ser chamado periodicamente pelo loop central.
+        """
+        if now >= self._next_sensor_at:
+            self._tick_sensors(now)
+            self._next_sensor_at = now + self.sensor_period_s
+
+        rp = float(self.state.get("report_peri", 60) or 0)
+        if rp > 0 and now >= self._next_report_at:
+            self._send_report()
+            self._next_report_at = now + rp
+
+        r2p = float(self.state.get("report2_peri", 7200) or 0)
+        if r2p > 0 and now >= self._next_report2_at:
+            self._send_report2()
+            self._next_report2_at = now + r2p
+
+        self._maybe_save_state()
 
     def _reboot(self):
         try:
             print(f"{self.mac} simulating reboot...")
             self.client.disconnect()
-            self._save_state()
+            self._dirty = True
+            self._maybe_save_state(force=True)
             time.sleep(2)
-            self.client.connect(self.broker, self.port)
+            self.client.reconnect()
         except Exception as e:
             logger.exception("%s erro em reboot: %s", self.mac, e)
 
     def run(self):
+        """
+        Compat: mantém API antiga, mas não recomendado para alta escala.
+        Preferir `start_connect()` + loop central chamando `loop()` e `tick()`.
+        """
+        self.start_connect()
         self.client.loop_forever()
 
 

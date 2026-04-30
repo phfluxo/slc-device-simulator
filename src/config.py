@@ -7,8 +7,37 @@ import os
 # Base dos tópicos de comando: slc/cmd/<MAC>/...
 TOPIC_CMD_BASE = "slc/cmd"
 
+def _pick_state_dir() -> str:
+    """
+    Escolhe um diretório de estado gravável.
+
+    Em alguns ambientes (ex.: volume Docker com permissões inesperadas),
+    `data/` pode não ser gravável pelo usuário do processo. Nesse caso,
+    fazemos fallback para `/tmp/slc-device-state` para não quebrar a simulação.
+    """
+    preferred = os.environ.get("STATE_DIR", "data")
+    candidates = [preferred, "/tmp/slc-device-state"]
+
+    for d in candidates:
+        try:
+            os.makedirs(d, exist_ok=True)
+            test_path = os.path.join(d, ".write_test")
+            with open(test_path, "w", encoding="utf-8") as f:
+                f.write("ok")
+            try:
+                os.remove(test_path)
+            except OSError:
+                pass
+            return d
+        except OSError:
+            continue
+
+    # Último fallback: deixa como o preferred e permite que o erro seja observado
+    return preferred
+
+
 # Pasta onde são gravados os arquivos de estado dos dispositivos (JSON)
-STATE_DIR = os.environ.get("STATE_DIR", "data")
+STATE_DIR = _pick_state_dir()
 
 # Formato do retorno de report/report2: "json" (legível, com vírgula final) ou "msgpack" (igual ao dispositivo)
 REPORT_RETURN_FORMAT = os.environ.get("REPORT_RETURN_FORMAT", "msgpack")

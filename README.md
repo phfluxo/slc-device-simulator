@@ -40,6 +40,34 @@ cp .env.example .env
 | `NUM_DEVICES` | Não | Número de dispositivos a simular (default: `1`) |
 | `OPENWEATHER_API_KEY` | Não | Chave OpenWeather; se definida, usa temperatura real da API |
 
+## Escalabilidade (15k–20k+ devices por container)
+
+O simulador foi ajustado para evitar **threads por device** (que inviabilizam 10k+). Agora há um **loop central** que:
+
+- processa o MQTT (I/O) em *chunks* por iteração
+- executa sensores/reports por *tick* (default: 1Hz)
+- reduz I/O de disco salvando estado com *throttling*
+
+### Variáveis de tuning (opcionais)
+
+Você pode ajustar o comportamento via variáveis de ambiente (ex.: no `.env`):
+
+- `CONNECT_BATCH` (default `500`): quantos devices iniciam conexão antes de uma pausa curta.
+- `CONNECT_BATCH_SLEEP_S` (default `0.05`): pausa entre lotes de conexão.
+- `MQTT_LOOPS_PER_ITER` (default `2000`): quantos `client.loop()` rodar por iteração do loop central.
+- `TICK_PERIOD_S` (default `1.0`): frequência para sensores/reports/persistência (em segundos).
+- `IDLE_SLEEP_S` (default `0.005`): `sleep` do loop central (controla CPU vs latência).
+- `STATE_DIR_FALLBACK` (default `/tmp/slc-device-state`): usado automaticamente se um `data/<MAC>.json` existir mas não for gravável (ex.: arquivos criados por outro usuário/UID).
+
+### Limites do sistema (importante)
+
+Em cargas grandes (15k–30k+ conexões), é comum bater em:
+
+- **`ulimit -n` / file descriptors** (erro: *Too many open files*)
+- **limite de portas efêmeras por IP** para conexões TCP de saída
+
+Para 30k+ e especialmente 100k+, normalmente é necessário **distribuir em múltiplos containers/processos** (cada container com IP próprio na rede Docker) e ajustar limites do host/container.
+
 ## Como rodar
 
 1. Configure o `.env` (copie de `.env.example`).

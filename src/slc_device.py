@@ -372,15 +372,12 @@ class SLCDevice:
         """
         Serializa o payload de report/report2 conforme REPORT_RETURN_FORMAT.
         - msgpack: bytes (igual ao dispositivo real).
-        - json: string com vírgula após o último item (facilita visualização).
+        - json: string JSON válida.
         """
         if REPORT_RETURN_FORMAT == "msgpack":
             return msgpack.packb(data)
         if REPORT_RETURN_FORMAT == "json":
-            payload = json.dumps(data)
-            if payload.endswith("}"):
-                payload = payload[:-1] + ",}"
-            return payload
+            return json.dumps(data)
         return None
 
     def _publish_event(self, event_type: str, timestamp: int):

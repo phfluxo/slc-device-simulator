@@ -10,7 +10,7 @@ TOPIC_CMD_BASE = "slc/cmd"
 # Pasta onde são gravados os arquivos de estado dos dispositivos (JSON)
 STATE_DIR = os.environ.get("STATE_DIR", "data")
 
-# Formato do retorno de report/report2: "json" (legível, com vírgula final) ou "msgpack" (igual ao dispositivo)
+# Formato do retorno de report/report2: "json" ou "msgpack" (igual ao dispositivo)
 REPORT_RETURN_FORMAT = os.environ.get("REPORT_RETURN_FORMAT", "msgpack")
 
 
